@@ -138,6 +138,14 @@ type OIDCIssuer struct {
 	// This should only be set to true for trusted internal identity providers (e.g., Microsoft Entra, ADFS)
 	// that perform email verification through their own processes but don't include the email_verified claim.
 	SkipEmailVerification bool `json:"SkipEmailVerification,omitempty" yaml:"skip-email-verification,omitempty"`
+
+	// JWKSURL is an optional parameter specifying the URL to fetch JWKS keys from,
+	// bypassing OIDC discovery.
+	JWKSURL string `json:"JWKSURL,omitempty" yaml:"jwks-url,omitempty"`
+
+	// SupportedSigningAlgs specifies the expected signing algorithms (e.g. ["ES256"]).
+	// If empty, go-oidc defaults to RS256.
+	SupportedSigningAlgs []string `json:"SupportedSigningAlgs,omitempty" yaml:"supported-signing-algs,omitempty"`
 }
 
 func MetaRegex(issuer string) (*regexp.Regexp, error) {
@@ -186,6 +194,8 @@ func (fc *FulcioConfig) GetIssuer(issuerURL string) (OIDCIssuer, bool) {
 				SubjectDomain:         iss.SubjectDomain,
 				CIProvider:            iss.CIProvider,
 				SkipEmailVerification: iss.SkipEmailVerification,
+				JWKSURL:               iss.JWKSURL,
+				SupportedSigningAlgs:  iss.SupportedSigningAlgs,
 			}, true
 		}
 	}
@@ -201,7 +211,10 @@ func (fc *FulcioConfig) GetVerifier(issuerURL string, opts ...InsecureOIDCConfig
 	if !ok {
 		return nil, false
 	}
-	cfg := &oidc.Config{ClientID: iss.ClientID}
+	cfg := &oidc.Config{
+		ClientID:             iss.ClientID,
+		SupportedSigningAlgs: iss.SupportedSigningAlgs,
+	}
 	for _, o := range opts {
 		o(cfg)
 	}
@@ -237,13 +250,20 @@ func (fc *FulcioConfig) GetVerifier(issuerURL string, opts ...InsecureOIDCConfig
 	ctx, cancel := context.WithTimeout(context.Background(), defaultOIDCDiscoveryTimeout)
 	defer cancel()
 
-	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, client), issuerURL)
-	if err != nil {
-		log.Logger.Errorf("Failed to create provider for issuer URL %q: %v", issuerURL, err)
-		return nil, false
+	var verifier *oidc.IDTokenVerifier
+	if iss.JWKSURL != "" {
+		keySet := oidc.NewRemoteKeySet(oidc.ClientContext(ctx, client), iss.JWKSURL)
+		verifier = oidc.NewVerifier(issuerURL, keySet, cfg)
+	} else {
+		provider, err := oidc.NewProvider(oidc.ClientContext(ctx, client), issuerURL)
+		if err != nil {
+			log.Logger.Errorf("Failed to create provider for issuer URL %q: %v", issuerURL, err)
+			return nil, false
+		}
+		verifier = provider.Verifier(cfg)
 	}
 
-	vwf := &verifierWithConfig{provider.Verifier(cfg), cfg}
+	vwf := &verifierWithConfig{verifier, cfg}
 	if v == nil {
 		v = []*verifierWithConfig{vwf}
 	} else {
@@ -386,12 +406,22 @@ func (fc *FulcioConfig) insertVerifier(iss OIDCIssuer) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultOIDCDiscoveryTimeout)
 	defer cancel()
-	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, client), iss.IssuerURL)
-	if err != nil {
-		return err
+	cfg := &oidc.Config{
+		ClientID:             iss.ClientID,
+		SupportedSigningAlgs: iss.SupportedSigningAlgs,
 	}
-	cfg := &oidc.Config{ClientID: iss.ClientID}
-	fc.verifiers[iss.IssuerURL] = []*verifierWithConfig{{provider.Verifier(cfg), cfg}}
+	var verifier *oidc.IDTokenVerifier
+	if iss.JWKSURL != "" {
+		keySet := oidc.NewRemoteKeySet(oidc.ClientContext(ctx, client), iss.JWKSURL)
+		verifier = oidc.NewVerifier(iss.IssuerURL, keySet, cfg)
+	} else {
+		provider, err := oidc.NewProvider(oidc.ClientContext(ctx, client), iss.IssuerURL)
+		if err != nil {
+			return err
+		}
+		verifier = provider.Verifier(cfg)
+	}
+	fc.verifiers[iss.IssuerURL] = []*verifierWithConfig{{verifier, cfg}}
 	return nil
 }
 
